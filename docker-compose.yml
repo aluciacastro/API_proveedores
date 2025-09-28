@@ -1,0 +1,296 @@
+version: '3.8'
+
+# =====================================================
+# SERVICIOS PRINCIPALES
+# =====================================================
+
+services:
+  # API Multi-Cloud
+  multicloud-api:
+    build: 
+      context: .
+      dockerfile: Dockerfile
+    container_name: multicloud-api
+    hostname: multicloud-api
+    ports:
+      - "${API_PORT:-5000}:5000"
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - DATABASE_URL=postgresql://multicloud:${DB_PASSWORD:-multicloud123}@db:5432/multicloud
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-multicloud123}@redis:6379/0
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - MAX_COST_LIMIT=${MAX_COST_LIMIT:-1000.0}
+      - METRICS_ENABLED=true
+      - CORS_ENABLED=true
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./logs:/var/log/multicloud
+      - ./config:/app/config:ro
+    networks:
+      - multicloud-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+        reservations:
+          memory: 256M
+          cpus: '0.25'
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Base de Datos PostgreSQL
+  db:
+    image: postgres:15-alpine
+    container_name: multicloud-db
+    hostname: multicloud-db
+    environment:
+      - POSTGRES_DB=multicloud
+      - POSTGRES_USER=multicloud
+      - POSTGRES_PASSWORD=${DB_PASSWORD:-multicloud123}
+      - POSTGRES_INITDB_ARGS=--auth-host=md5
+      - PGDATA=/var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./scripts/seed-data.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    networks:
+      - multicloud-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U multicloud -d multicloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis para Caching y Rate Limiting
+  redis:
+    image: redis:7-alpine
+    container_name: multicloud-redis
+    hostname: multicloud-redis
+    command: >
+      redis-server 
+      --requirepass ${REDIS_PASSWORD:-multicloud123}
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+      - ./config/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    networks:
+      - multicloud-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+# =====================================================
+# SERVICIOS DE MONITOREO
+# =====================================================
+
+  # Prometheus para Métricas
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: multicloud-prometheus
+    hostname: prometheus
+    ports:
+      - "${PROMETHEUS_EXTERNAL_PORT:-9091}:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--web.enable-lifecycle'
+      - '--web.enable-admin-api'
+      - '--storage.tsdb.retention.time=30d'
+    networks:
+      - multicloud-network
+    restart: unless-stopped
+    depends_on:
+      - multicloud-api
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+
+  # Grafana para Dashboards
+  grafana:
+    image: grafana/grafana:10.0.0
+    container_name: multicloud-grafana
+    hostname: grafana
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin123}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_INSTALL_PLUGINS=grafana-piechart-panel,grafana-worldmap-panel
+      - GF_SECURITY_SECRET_KEY=${GRAFANA_SECRET_KEY:-your-secret-key}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/plugins:/var/lib/grafana/plugins
+    networks:
+      - multicloud-network
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+
+  # Jaeger para Distributed Tracing (Opcional)
+  jaeger:
+    image: jaegertracing/all-in-one:1.46
+    container_name: multicloud-jaeger
+    hostname: jaeger
+    ports:
+      - "${JAEGER_UI_PORT:-16686}:16686"
+      - "${JAEGER_COLLECTOR_PORT:-14268}:14268"
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    networks:
+      - multicloud-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+    profiles:
+      - monitoring
+      - full
+
+# =====================================================
+# SERVICIOS DE DESARROLLO (OPCIONAL)
+# =====================================================
+
+  # pgAdmin para administración de PostgreSQL
+  pgadmin:
+    image: dpage/pgadmin4:7.4
+    container_name: multicloud-pgadmin
+    hostname: pgadmin
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=${PGADMIN_EMAIL:-admin@company.com}
+      - PGADMIN_DEFAULT_PASSWORD=${PGADMIN_PASSWORD:-admin123}
+      - PGADMIN_CONFIG_SERVER_MODE=False
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./config/servers.json:/pgadmin4/servers.json:ro
+    networks:
+      - multicloud-network
+    restart: unless-stopped
+    depends_on:
+      - db
+    profiles:
+      - development
+      - admin
+
+  # Redis Insight para administración de Redis
+  redis-insight:
+    image: redislabs/redisinsight:1.14.0
+    container_name: multicloud-redis-insight
+    hostname: redis-insight
+    ports:
+      - "${REDIS_INSIGHT_PORT:-8001}:8001"
+    volumes:
+      - redis_insight_data:/db
+    networks:
+      - multicloud-network
+    restart: unless-stopped
+    depends_on:
+      - redis
+    profiles:
+      - development
+      - admin
+
+# =====================================================
+# VOLÚMENES PERSISTENTES
+# =====================================================
+
+volumes:
+  # Datos de aplicación
+  postgres_data:
+    driver: local
+    name: multicloud_postgres_data
+  
+  redis_data:
+    driver: local
+    name: multicloud_redis_data
+  
+  # Datos de monitoreo
+  prometheus_data:
+    driver: local
+    name: multicloud_prometheus_data
+  
+  grafana_data:
+    driver: local
+    name: multicloud_grafana_data
+  
+  # Datos de administración
+  pgadmin_data:
+    driver: local
+    name: multicloud_pgadmin_data
+  
+  redis_insight_data:
+    driver: local
+    name: multicloud_redis_insight_data
+
+# =====================================================
+# REDES
+# =====================================================
+
+networks:
+  multicloud-network:
+    driver: bridge
+    name: multicloud_network
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.20.0.0/16
+          gateway: 172.20.0.1
+
+# =====================================================
+# CONFIGURACIÓN DE PROFILES
+# =====================================================
+
+# Profiles disponibles:
+# - default: API + DB + Redis
+# - monitoring: + Prometheus + Grafana + Jaeger
